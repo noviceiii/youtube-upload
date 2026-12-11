@@ -1,6 +1,6 @@
 # YouTube Upload Script
 
-Version 1.4.1
+Version 1.4.2
 
 ## Overview
 
@@ -17,7 +17,7 @@ A Python script for tech enthusiasts looking to automate video uploads to YouTub
 
 ## How It Works
 
-1. **Authentication**: Uses **OAuth 2.0** for secure access. The script provides a URL for manual entry on headless systems, with automatic token refresh to minimize re-authentication.
+1. **Authentication**: Uses **OAuth 2.0** for secure access. The first authorization uses the loopback redirect for desktop apps (a local web server on the device); on headless systems it is reached through an SSH tunnel. Afterwards tokens are refreshed automatically.
     - **Token Management**: Automatically refreshes tokens when they expire, are invalid, or based on a configurable refresh interval. Tokens are stored in `youtube_oauth2_store.json` (file mode `600` after each save).
 
 2. **Upload Process**: 
@@ -197,9 +197,23 @@ pip install -r requirements.txt
 
 -   Restrict secrets on disk: `chmod 600 config.cfg` (SMTP password and credential paths) and `chmod 600` on the OAuth token file (`oauth2_storage_file`). After each token write the script sets the token file mode to `0o600`.
 
-### OAuth out-of-band (OOB) flow
+### First authorization on a headless system (loopback redirect)
 
-Headless authentication still uses Google's paste-the-code OOB redirect (`urn:ietf:wg:oauth:2.0:oob`): the script prints an authorization URL, you sign in, then paste the code back. Google has **deprecated** this OOB flow; treating the pasted code as a secret is a known risk, and Google may reject OOB for some client types. This release does **not** change that flow.
+The first authorization uses Google's supported loopback redirect for desktop apps. The script starts a small web server on `127.0.0.1:8080` (change with `auth_port` in `config.cfg`) and prints an authorization URL.
+
+1. On a computer with a browser, open an SSH tunnel to the device and keep it open:
+   ```bash
+   ssh -L 8080:127.0.0.1:8080 <user>@<raspberrypi>
+   ```
+2. In a second session on the device, start the authorization:
+   ```bash
+   python3 youtube-upload.py --no-upload
+   ```
+3. Open the printed URL in the browser of the computer, sign in and allow access. Google redirects the browser to `http://127.0.0.1:8080/`, the tunnel forwards this to the script, and the tokens are saved in `oauth2_storage_file` (mode `600`).
+
+The authorization needs a terminal; started without one (e.g. from cron) the script stops with a message instead of waiting. It stops waiting after `auth_timeout_seconds` (default 600).
+
+The OAuth client in the Google Cloud Console must be of type **Desktop app**. The OAuth app must be **In production**: in status **Testing** the refresh token expires after 7 days.
 
 ### Email Notifications (Optional)
 
@@ -276,3 +290,11 @@ To enable email notifications for upload success/failure:
 - **Authentication errors**: Delete the `youtube_oauth2_store.json` file and re-authenticate.
 
 ```
+
+## Recent Changes (1.4.2)
+
+### Supported authorization flow
+- The first authorization no longer uses the deprecated out-of-band (OOB) flow with copy and paste of the code. It uses the loopback redirect (`InstalledAppFlow.run_local_server`, bound to `127.0.0.1`), which on headless systems is reached through an SSH tunnel.
+- New optional settings `auth_port` (default 8080) and `auth_timeout_seconds` (default 600) in `[authentication]`.
+- Without a terminal (e.g. cron) the script does not start a new authorization but stops with a message.
+- Existing token files keep working; no new authorization is needed as long as the refresh token is valid.

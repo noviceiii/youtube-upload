@@ -7,6 +7,7 @@
 # Exits with non-zero status code on critical upload errors (e.g., 400 uploadLimitExceeded).
 # Validates configuration file paths and exits with meaningful errors if invalid.
 # @version 1.4.1, 2026-09-06
+# @version 1.4.2, 2026-12-11   first authorization with the loopback redirect instead of the deprecated OOB flow
 
 import configparser
 import http.client
@@ -172,6 +173,17 @@ RETRIABLE_EXCEPTIONS = (
 )  # Exceptions to retry
 
 # OAuth 2.0 and API settings
+# Loopback authorization (first login on a headless system via SSH tunnel)
+try:
+    AUTH_PORT = config.getint('authentication', 'auth_port', fallback=8080)
+    AUTH_TIMEOUT_SECONDS = config.getint('authentication', 'auth_timeout_seconds', fallback=600)
+except ValueError as e:
+    print(f"Error: Invalid value in [authentication] of '{config_file_path}': {e}")
+    sys.exit(1)
+if not 1 <= AUTH_PORT <= 65535:
+    print(f"Error: auth_port must be between 1 and 65535, is {AUTH_PORT}.")
+    sys.exit(1)
+
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube"]  # OAuth scopes
 YOUTUBE_API_SERVICE_NAME = "youtube"  # YouTube API service name
 YOUTUBE_API_VERSION = "v3"  # YouTube API version
@@ -279,6 +291,62 @@ def refresh_token_with_retry(creds):
     logger.error(f"Token refresh failed after {MAX_RETRIES} retries.")
     return False
 
+def authenticate_loopback():
+    """
+    First authorization with Google's loopback redirect for desktop apps.
+
+    Starts a small web server on 127.0.0.1:<AUTH_PORT> and prints the authorization
+    URL. On a headless system the user opens an SSH tunnel from a computer with a
+    browser, e.g.  ssh -L 8080:127.0.0.1:8080 user@raspberrypi  and opens the URL
+    in that computer's browser. Google redirects the browser to
+    http://127.0.0.1:<AUTH_PORT>/, which the tunnel forwards to this server.
+
+    The deprecated out-of-band flow (copy and paste of the code) is not used.
+    Without a terminal (e.g. started from cron) no new authorization is started,
+    so an unattended run does not wait forever.
+    """
+    if not sys.stdin.isatty():
+        logger.error("No valid credentials found and no terminal available for a new authorization. "
+                     "Run the script interactively with --no-upload to authorize.")
+        print("No valid credentials found. Run the script interactively with --no-upload to authorize.")
+        sys.exit(1)
+
+    logger.info("No valid credentials found, starting loopback authorization.")
+    flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRETS_FILE, SCOPES)
+    prompt_message = (
+        "\nAuthorize the application in a browser on a computer with a desktop.\n"
+        f"On a headless system first open an SSH tunnel from that computer:\n"
+        f"    ssh -L {AUTH_PORT}:127.0.0.1:{AUTH_PORT} <user>@<raspberrypi>\n"
+        "and keep that session open. Then open this URL in the browser:\n\n{url}\n"
+    )
+    try:
+        creds = flow.run_local_server(
+            host="127.0.0.1",  # IPv4 loopback, also what the SSH tunnel forwards to
+            port=AUTH_PORT,
+            open_browser=False,
+            authorization_prompt_message=prompt_message,
+            success_message="Authorization completed. You may close this window.",
+            timeout_seconds=AUTH_TIMEOUT_SECONDS,
+            access_type="offline",  # Enable refresh token
+            prompt="consent",  # Make sure a refresh token is issued
+        )
+    except Exception as e:
+        logger.error(f"Authorization failed: {e}")
+        print(f"Authorization failed: {e}")
+        sys.exit(1)
+
+    if not creds or not creds.refresh_token:
+        logger.error("Authorization did not return a refresh token. Please authorize again.")
+        print("Authorization did not return a refresh token. Please authorize again.")
+        sys.exit(1)
+
+    logger.info(f"Credentials obtained: expiry={creds.expiry}, has_refresh_token={bool(creds.refresh_token)}")
+    if not creds.expiry:  # Set default expiry if none provided
+        logger.warning("No expiry set after initial authentication, setting manually.")
+        creds.expiry = datetime.now(timezone.utc) + timedelta(seconds=3600)
+    save_tokens(creds)  # Save new credentials (mode 600)
+    return creds
+
 def get_authenticated_service(args):
     """
     Get an authenticated YouTube service object for headless systems.
@@ -339,31 +407,7 @@ def get_authenticated_service(args):
             creds = None
 
     if not creds or not creds.valid:  # No valid credentials, start new authentication
-        logger.info("No valid credentials found, initiating manual authentication for headless system.")
-        flow = InstalledAppFlow.from_client_secrets_file(
-            CLIENT_SECRETS_FILE, SCOPES, redirect_uri="urn:ietf:wg:oauth:2.0:oob"  # Headless OAuth flow
-        )
-        authorization_url, _ = flow.authorization_url(
-            access_type='offline',  # Enable refresh token
-            include_granted_scopes='true',
-            prompt='select_account'  # Avoid invalidating existing tokens
-        )
-        logger.info(f"Please visit this URL to authorize the application: {authorization_url}")
-        print(f"Please visit this URL to authorize the application:\n{authorization_url}")
-        code = input("Enter the authorization code: ").strip()  # Get auth code from user
-        logger.info("Authorization code received; exchanging for tokens.")
-
-        try:
-            flow.fetch_token(code=code)  # Exchange code for tokens
-            creds = flow.credentials
-            logger.info(f"Credentials obtained: expiry={creds.expiry}, has_refresh_token={bool(creds.refresh_token)}")
-            if not creds.expiry:  # Set default expiry if none provided
-                logger.warning("No expiry set after initial authentication, setting manually.")
-                creds.expiry = datetime.now(timezone.utc) + timedelta(seconds=3600)
-            save_tokens(creds)  # Save new credentials
-        except Exception as e:
-            logger.error(f"Failed to fetch token with code: {e}")
-            sys.exit(1)
+        creds = authenticate_loopback()
 
     # Final validation and refresh
     if creds and (not creds.valid or creds.expired) and creds.refresh_token:
